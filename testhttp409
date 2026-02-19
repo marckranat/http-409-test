@@ -1,0 +1,71 @@
+<?php
+/**
+ * WAF / Proxy / Hosting Diagnostic Probe
+ * Safe: no writes outside /tmp, no app state changes
+ */
+
+header('Content-Type: application/json');
+header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
+header('Pragma: no-cache');
+
+$now = microtime(true);
+$pid = getmypid();
+$reqId = bin2hex(random_bytes(6));
+$tmpFile = sys_get_temp_dir() . '/waf_probe_' . md5($_SERVER['REMOTE_ADDR']);
+
+$previous = null;
+if (file_exists($tmpFile)) {
+    $previous = json_decode(file_get_contents($tmpFile), true);
+}
+
+$current = [
+    'timestamp' => $now,
+    'pid'       => $pid,
+    'req_id'    => $reqId,
+    'method'    => $_SERVER['REQUEST_METHOD'] ?? null,
+    'uri'       => $_SERVER['REQUEST_URI'] ?? null,
+    'remote_ip' => $_SERVER['REMOTE_ADDR'] ?? null,
+    'xff'       => $_SERVER['HTTP_X_FORWARDED_FOR'] ?? null,
+    'xproto'    => $_SERVER['HTTP_X_FORWARDED_PROTO'] ?? null,
+    'user_agent'=> $_SERVER['HTTP_USER_AGENT'] ?? null,
+];
+
+file_put_contents($tmpFile, json_encode($current));
+
+$response = [
+    'current'  => $current,
+    'previous'=> $previous,
+    'analysis' => []
+];
+
+/**
+ * Analysis
+ */
+
+// 1. Duplicate execution detection
+if ($previous) {
+    $delta = abs($now - $previous['timestamp']);
+    if ($delta < 1.0) {
+        $response['analysis'][] = "Multiple executions within {$delta}s — possible request replay or proxy retry";
+    }
+}
+
+// 2. PID reuse (fastcgi / proxy buffering oddities)
+if ($previous && $previous['pid'] === $pid) {
+    $response['analysis'][] = "Same PHP process handled consecutive requests — aggressive buffering or reuse";
+}
+
+// 3. Proxy indicators
+if (!empty($_SERVER['HTTP_X_FORWARDED_FOR'])) {
+    $response['analysis'][] = "X-Forwarded-For present — request passed through proxy";
+}
+
+// 4. Caching sanity check
+$response['analysis'][] = "Cache headers explicitly disabled — response should never be cached";
+
+// 5. Concurrency hint
+if ($previous && $previous['req_id'] === $reqId) {
+    $response['analysis'][] = "Identical request ID reused — upstream replay suspected";
+}
+
+echo json_encode($response, JSON_PRETTY_PRINT);
